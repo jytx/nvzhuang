@@ -15,6 +15,48 @@ _isApp = true
 // #endif
 export const isApp = _isApp
 
+const SUPPORTED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+const MIME_TO_EXTENSION: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+}
+
+function normalizeImageMime(mime: string | undefined): string | null {
+  if (!mime)
+    return null
+  const normalized = mime.split(';')[0].trim().toLowerCase()
+  return SUPPORTED_IMAGE_MIMES.has(normalized) ? normalized : null
+}
+
+export function imageExtensionForMime(mime: string): string {
+  const normalized = normalizeImageMime(mime)
+  return normalized ? MIME_TO_EXTENSION[normalized] : 'png'
+}
+
+/**
+ * 推断图片的真实 MIME：优先使用 data URL 声明，其次使用 URL 扩展名。
+ * 后端已按 magic bytes 生成 data URL，这里只做安全白名单校验。
+ */
+export function resolveImageDownloadMime(imageUrl: string): string {
+  const dataUrlMime = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(imageUrl)?.[1]
+  const declared = normalizeImageMime(dataUrlMime)
+  if (declared)
+    return declared
+
+  const path = imageUrl.split(/[?#]/, 1)[0]
+  const extension = path.match(/\.(jpe?g|png|webp)$/i)?.[1]?.toLowerCase()
+  const extensionMime = extension === 'jpg' || extension === 'jpeg'
+    ? 'image/jpeg'
+    : extension === 'webp'
+      ? 'image/webp'
+      : extension === 'png'
+        ? 'image/png'
+        : null
+
+  return extensionMime || 'image/png'
+}
+
 export function showToast(title: string, icon: 'none' | 'success' | 'error' = 'none') {
   uni.showToast({
     title,
@@ -81,7 +123,8 @@ export async function saveImageToAlbum(imageUrl: string): Promise<boolean> {
     try {
       const a = document.createElement('a')
       a.href = imageUrl
-      a.download = `tryon_${Date.now()}.png`
+      const mime = resolveImageDownloadMime(imageUrl)
+      a.download = `tryon_${Date.now()}.${imageExtensionForMime(mime)}`
       document.body.appendChild(a)
       a.click()
       document.body.removeChild(a)
