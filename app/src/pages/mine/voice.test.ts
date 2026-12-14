@@ -2,12 +2,21 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { VOICE_PROVIDER_STORAGE_KEY } from '@/composables/voice/useVoiceProviderPreference'
 import { CONVERSATION_ARCHIVE_STORAGE_KEY } from '@/composables/voice/conversationArchive'
+import AvatarRenderer from '@/components/companion/AvatarRenderer.vue'
 import Voice from './voice.vue'
 
-const hideState = vi.hoisted(() => ({ handler: undefined as (() => void) | undefined }))
+const hideState = vi.hoisted(() => ({
+  handler: undefined as (() => void) | undefined,
+  loadHandler: undefined as ((options?: Record<string, string>) => void) | undefined,
+  showHandler: undefined as (() => void) | undefined,
+}))
+const tryonTransfer = vi.hoisted(() => ({
+  staged: null as null | { id: string, status: 'success', garment_id: string, model: string, created_at: string, result_url: string },
+}))
 vi.mock('@dcloudio/uni-app', () => ({
   onHide: (handler: () => void) => { hideState.handler = handler },
-  onLoad: vi.fn(),
+  onLoad: (handler: typeof hideState.loadHandler) => { hideState.loadHandler = handler },
+  onShow: (handler: () => void) => { hideState.showHandler = handler },
 }))
 vi.mock('@/api/voice', () => ({
   getVoiceStatus: vi.fn(async () => ({})),
@@ -17,6 +26,11 @@ vi.mock('@/api/voice', () => ({
   startVoiceTask: vi.fn(),
 }))
 vi.mock('@/store/settings', () => ({ useSettingsStore: () => ({ serverBaseUrl: 'http://localhost:8000', clientConfig: { provider: 'gemini', apiKey: '', baseUrl: '', model: '' }, useMock: true }) }))
+vi.mock('@/store/tryon', () => ({
+  useTryonStore: () => ({
+    getStagedCompanionAvatar: (id: string) => tryonTransfer.staged?.id === id ? tryonTransfer.staged : null,
+  }),
+}))
 
 type Handler = (event?: unknown) => void
 interface MockSocket {
@@ -89,6 +103,9 @@ beforeEach(() => {
   writes = []
   unlinks = []
   hideState.handler = undefined
+  hideState.loadHandler = undefined
+  hideState.showHandler = undefined
+  tryonTransfer.staged = null
   audioSampleRate = 48000
   recorder = { start: vi.fn(), stop: vi.fn() }
   getUserMedia = vi.fn(async () => {
@@ -216,6 +233,35 @@ function binaryMessages(socket: MockSocket) {
 }
 
 describe('voice cross-platform lifecycle', () => {
+  it('shows the simple customer call surface and defaults route loads to SeedDuplex', async () => {
+    const wrapper = render()
+    hideState.loadHandler?.({})
+    await flushPromises()
+
+    expect(wrapper.get('.customer-call-page').text()).toContain('豆包实时语音')
+    expect(wrapper.get('.customer-primary-button').text()).toBe('开始通话')
+    expect(wrapper.get('.voice-page').isVisible()).toBe(false)
+    expect(localStorage.getItem(VOICE_PROVIDER_STORAGE_KEY)).toBe('seeduplex')
+  })
+
+  it('uses a staged tryon result as the in-call companion image without putting it in the route', async () => {
+    const imageUrl = `data:image/png;base64,AAAA`
+    tryonTransfer.staged = {
+      id: 'job-123',
+      status: 'success',
+      garment_id: 'SPR-0001',
+      model: 'gemini',
+      created_at: new Date(0).toISOString(),
+      result_url: imageUrl,
+    }
+    const wrapper = render()
+    hideState.loadHandler?.({ provider: 'seeduplex', tryonJobId: 'job-123' })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="imported-tryon-notice"]').text()).toContain('已使用本次换装结果')
+    expect(wrapper.get('.avatar-image').attributes('src')).toBe(imageUrl)
+  })
+
   it('refreshes local storage usage after a conversation is archived', async () => {
     localStorage.removeItem(CONVERSATION_ARCHIVE_STORAGE_KEY)
     const wrapper = render()
@@ -539,6 +585,21 @@ describe('voice cross-platform lifecycle', () => {
     expect(tracks[0].stop).toHaveBeenCalledOnce()
     expect(sent(socket).some(event => event.type === 'input.end')).toBe(false)
     expect(sent(socket).some(event => event.type === 'input.cancel')).toBe(true)
+  })
+
+  it('keeps one avatar renderer and pauses it across app background transitions', async () => {
+    const wrapper = render()
+    const renderers = wrapper.findAllComponents(AvatarRenderer)
+    expect(renderers).toHaveLength(1)
+    expect(renderers[0].props('visible')).toBe(true)
+
+    hideState.handler?.()
+    await wrapper.vm.$nextTick()
+    expect(renderers[0].props('visible')).toBe(false)
+
+    hideState.showHandler?.()
+    await wrapper.vm.$nextTick()
+    expect(renderers[0].props('visible')).toBe(true)
   })
 
   it('stops capture when the H5 document becomes hidden', async () => {

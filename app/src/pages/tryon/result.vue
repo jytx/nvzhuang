@@ -53,6 +53,16 @@ function handleTryAnother() {
   })
 }
 
+function handleStartCompanion() {
+  if (!job.value || !tryonStore.stageCompanionAvatar(job.value)) {
+    showToast('当前换装结果无法安全用于伴侣形象，请重新生成')
+    return
+  }
+  uni.navigateTo({
+    url: `/pages/mine/voice?provider=seeduplex&tryonJobId=${encodeURIComponent(job.value.id)}`,
+  })
+}
+
 onLoad(async (options: any) => {
   const jobId = options?.id ? decodeURIComponent(options.id) : null
   if (jobId) {
@@ -104,11 +114,15 @@ onLoad(async (options: any) => {
 
       <view class="result-meta">
         <text class="meta-item">生成时间：{{ new Date(job.created_at).toLocaleString() }}</text>
-        <text class="meta-item">AI 引擎：{{ job.model }}</text>
+        <text class="meta-item">AI 引擎：{{ job.model || job.model_key }}</text>
       </view>
 
       <!-- 操作按钮组 -->
       <view class="actions-group">
+        <view data-testid="start-companion" class="action-btn companion" @tap="handleStartCompanion">
+          <view class="i-carbon-phone-voice mr-1 text-15px" />
+          <text>用此形象开始通话</text>
+        </view>
         <view class="action-btn primary" @tap="handleSave">
           <view class="i-carbon-download mr-1 text-15px" />
           <text>保存到相册</text>
@@ -187,10 +201,12 @@ onLoad(async (options: any) => {
   margin-top: 40rpx;
   display: flex;
   gap: 20rpx;
+  flex-wrap: wrap;
 }
 
 .action-btn {
   flex: 1;
+  flex-basis: calc(50% - 10rpx);
   height: 86rpx;
   border-radius: 24rpx;
   display: flex;
@@ -203,6 +219,13 @@ onLoad(async (options: any) => {
     background: #cd7188;
     color: #ffffff;
     box-shadow: 0 8rpx 24rpx rgba(205, 113, 136, 0.28);
+  }
+
+  &.companion {
+    flex-basis: 100%;
+    background: linear-gradient(135deg, #7c4dff, #c06acb);
+    color: #ffffff;
+    box-shadow: 0 8rpx 24rpx rgba(124, 77, 255, 0.24);
   }
 
   &.secondary {

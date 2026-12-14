@@ -4,6 +4,10 @@ import { useTokenStore } from '@/store'
 import { getCurrentBaseUrl } from '@/utils'
 import { stringifyQuery } from './tools/queryString'
 
+export function isProxyEnabled(value: unknown) {
+  return value === true || value === 'true'
+}
+
 // 拦截器配置
 const httpInterceptor = {
   // 拦截前触发
@@ -39,7 +43,7 @@ const httpInterceptor = {
       const cleanPath = options.url.startsWith('/') ? options.url : `/${options.url}`
 
       // #ifdef H5
-      if (JSON.parse(import.meta.env.VITE_APP_PROXY_ENABLE)) {
+      if (isProxyEnabled(import.meta.env.VITE_APP_PROXY_ENABLE)) {
         // 自动拼接代理前缀
         options.url = import.meta.env.VITE_APP_PROXY_PREFIX + cleanPath
       }

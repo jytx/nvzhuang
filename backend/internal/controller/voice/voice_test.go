@@ -10,6 +10,8 @@ import (
 	"time"
 
 	voicelogic "backend/internal/logic/voice"
+	"github.com/gogf/gf/v2/frame/g"
+	"github.com/gogf/gf/v2/os/gcfg"
 	"github.com/gorilla/websocket"
 )
 
@@ -43,6 +45,13 @@ func readEvent(t *testing.T, conn *websocket.Conn) voicelogic.ServerEvent {
 }
 
 func TestSeedDuplexStartValidatesAudioAndClientKey(t *testing.T) {
+	adapter, err := gcfg.NewAdapterContent(`{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := g.Cfg().GetAdapter()
+	g.Cfg().SetAdapter(adapter)
+	t.Cleanup(func() { g.Cfg().SetAdapter(previous) })
 	for _, tc := range []struct {
 		name string
 		rate int

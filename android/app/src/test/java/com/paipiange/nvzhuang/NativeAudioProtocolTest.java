@@ -38,12 +38,18 @@ public final class NativeAudioProtocolTest {
     }
 
     @Test
-    public void boundsBase64BeforeDecoding() {
-        assertTrue(NativeAudioProtocol.isValidEncodedPcmLength("AA=="));
-        assertTrue(NativeAudioProtocol.isValidEncodedPcmLength(repeat('A', NativeAudioProtocol.MAX_ENCODED_PCM_CHARS)));
-        assertFalse(NativeAudioProtocol.isValidEncodedPcmLength(null));
-        assertFalse(NativeAudioProtocol.isValidEncodedPcmLength(""));
-        assertFalse(NativeAudioProtocol.isValidEncodedPcmLength(repeat('A', NativeAudioProtocol.MAX_ENCODED_PCM_CHARS + 1)));
+    public void validatesCanonicalBase64BeforeDecoding() {
+        assertTrue(NativeAudioProtocol.isValidEncodedPcm("AA=="));
+        assertTrue(NativeAudioProtocol.isValidEncodedPcm("AAA="));
+        assertTrue(NativeAudioProtocol.isValidEncodedPcm(repeat('A', NativeAudioProtocol.MAX_ENCODED_PCM_CHARS)));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm(null));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm(""));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm("AAA"));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm("AA A"));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm("AA-_"));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm("A==="));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm("AA=A"));
+        assertFalse(NativeAudioProtocol.isValidEncodedPcm(repeat('A', NativeAudioProtocol.MAX_ENCODED_PCM_CHARS + 4)));
     }
 
     private static String repeat(char value, int count) {

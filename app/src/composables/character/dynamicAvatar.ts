@@ -1,8 +1,10 @@
 import type { AvatarRenderer } from './staticAvatar'
-import { shallowRef } from 'vue'
+import type { AvatarMouthShape } from './useAvatarMotionController'
+import { computed, shallowRef, watch } from 'vue'
 import { CHARACTERS, OUTFITS, POSES } from './catalog'
+import { createAvatarMotionController } from './useAvatarMotionController'
 
-export type AvatarMouthShape = 'closed' | 'small' | 'medium' | 'wide'
+export type { AvatarMouthShape } from './useAvatarMotionController'
 export type AvatarRuntimeMode = 'dynamic2d' | 'reduced-motion' | 'static-fallback'
 
 export function normalizeAvatarAudioLevel(level: number) {
@@ -13,17 +15,8 @@ export function avatarMouthForLevel(level: number, speaking: boolean): { opennes
   if (!speaking)
     return { openness: 0, shape: 'closed' }
   const openness = Math.max(0.12, Math.min(1, Math.sqrt(normalizeAvatarAudioLevel(level)) * 1.8))
-  const shape = openness >= 0.72 ? 'wide' : openness >= 0.42 ? 'medium' : 'small'
+  const shape = openness >= 0.72 ? 'wide' : openness >= 0.42 ? 'round' : 'small'
   return { openness, shape }
-}
-
-function reducedMotionPreferred() {
-  try {
-    return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  }
-  catch {
-    return false
-  }
 }
 
 export function createDynamicAvatarRenderer() {
@@ -31,58 +24,38 @@ export function createDynamicAvatarRenderer() {
   const poseId = shallowRef(model.value.poseId)
   const outfitId = shallowRef(model.value.outfitId)
   const speaking = shallowRef(false)
-  const rms = shallowRef(0)
-  const mouthShape = shallowRef<AvatarMouthShape>('closed')
-  const mouthOpenness = shallowRef(0)
-  const eyesClosed = shallowRef(false)
-  const breath = shallowRef(0)
-  const headTilt = shallowRef(0)
-  const runtimeMode = shallowRef<AvatarRuntimeMode>(reducedMotionPreferred() ? 'reduced-motion' : 'dynamic2d')
+  const motion = createAvatarMotionController()
+  const runtimeMode = shallowRef<AvatarRuntimeMode>(motion.reducedMotion.value ? 'reduced-motion' : 'dynamic2d')
+  const breath = computed(() => (motion.breathScale.value - 1) * 100)
   let disposed = false
-  let smoothedLevel = 0
-  const startedAt = Date.now()
-  let nextBlinkAt = startedAt + 2400
-  let blinkUntil = 0
-
-  function updateMouth() {
-    const mouth = avatarMouthForLevel(smoothedLevel, speaking.value)
-    mouthShape.value = mouth.shape
-    mouthOpenness.value = mouth.openness
-  }
-
-  const timer = setInterval(() => {
-    if (disposed || runtimeMode.value !== 'dynamic2d')
-      return
-    const now = Date.now()
-    if (now >= nextBlinkAt) {
-      blinkUntil = now + 120
-      nextBlinkAt = now + 2600 + ((now >>> 4) % 1800)
-    }
-    eyesClosed.value = now < blinkUntil
-    const elapsed = (now - startedAt) / 1000
-    breath.value = Math.sin(elapsed * Math.PI) * (speaking.value ? 0.75 : 0.35)
-    const poseBias = poseId.value === 'profile' ? -1.2 : poseId.value === 'wave' || poseId.value === 'peace' ? 0.8 : 0
-    headTilt.value = poseBias + Math.sin(elapsed * 1.35) * (speaking.value ? 0.8 : 0.25)
-  }, 80)
+  const stopReducedMotionWatch = watch(motion.reducedMotion, (enabled) => {
+    if (!disposed && runtimeMode.value !== 'static-fallback')
+      runtimeMode.value = enabled ? 'reduced-motion' : 'dynamic2d'
+  }, { flush: 'sync' })
 
   const renderer: AvatarRenderer = {
     async load(modelId) {
       const next = CHARACTERS.find(item => item.avatarModelId === modelId)
       if (!next) {
-        if (!disposed)
+        if (!disposed) {
           runtimeMode.value = 'static-fallback'
+          motion.controller.setVisible(false)
+        }
         throw new Error('avatar_asset_missing')
       }
       if (!disposed) {
         model.value = next
-        runtimeMode.value = reducedMotionPreferred() ? 'reduced-motion' : 'dynamic2d'
+        runtimeMode.value = motion.reducedMotion.value ? 'reduced-motion' : 'dynamic2d'
+        motion.controller.setVisible(true)
       }
     },
     setExpression(name, weight = 1) {
       if (disposed)
         return
       speaking.value = name === 'speaking' && weight > 0
-      updateMouth()
+      motion.controller.setState(speaking.value ? 'speaking' : 'idle')
+      if (!speaking.value && !motion.previewActive.value)
+        motion.controller.setMouthShape('closed')
     },
     setPose(id) {
       if (!disposed && POSES.some(item => item.id === id))
@@ -93,25 +66,36 @@ export function createDynamicAvatarRenderer() {
         outfitId.value = id
     },
     feedAudioLevel(level) {
-      if (disposed)
-        return
-      const normalized = normalizeAvatarAudioLevel(level)
-      smoothedLevel = smoothedLevel * 0.58 + normalized * 0.42
-      rms.value = smoothedLevel
-      updateMouth()
+      if (!disposed)
+        motion.controller.setAudioLevel(normalizeAvatarAudioLevel(level))
     },
     dispose() {
       disposed = true
-      clearInterval(timer)
       speaking.value = false
-      rms.value = 0
-      mouthShape.value = 'closed'
-      mouthOpenness.value = 0
-      eyesClosed.value = false
-      breath.value = 0
-      headTilt.value = 0
+      stopReducedMotionWatch()
+      motion.controller.dispose()
     },
   }
 
-  return { renderer, model, poseId, outfitId, speaking, rms, mouthShape, mouthOpenness, eyesClosed, breath, headTilt, runtimeMode }
+  return {
+    renderer,
+    motionController: motion.controller,
+    motionState: motion.state,
+    model,
+    poseId,
+    outfitId,
+    speaking,
+    rms: motion.audioLevel,
+    mouthShape: motion.mouthShape,
+    mouthOpenness: motion.mouthWeight,
+    eyesClosed: motion.eyesClosed,
+    breath,
+    breathScale: motion.breathScale,
+    swayX: motion.swayX,
+    headTilt: motion.headTilt,
+    previewActive: motion.previewActive,
+    previewStrength: motion.previewStrength,
+    idleMotionEnabled: motion.idleMotionEnabled,
+    runtimeMode,
+  }
 }

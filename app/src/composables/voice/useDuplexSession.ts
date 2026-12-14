@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { supportsDuplexCapture, usePcmCapture } from './usePcmCapture'
 import type { CaptureOptions } from './usePcmCapture'
 import { useStreamingPlayer } from './useStreamingPlayer'
+import type { PlaybackMouthShape } from './nativeAudio'
 import type { DuplexLatencyEvent } from './useTurnLatency'
 import { INPUT_RATE, MAX_SOCKET_BUFFER, MAX_VOICE_TEXT_CHARS, OUTPUT_RATE, readVoiceEvent, validateVoiceEndpoint } from './voiceProtocol'
 import type { DuplexState, VoiceEvent } from './voiceProtocol'
@@ -28,7 +29,7 @@ const errorMessages: Record<string, string> = {
 
 interface DuplexStartOptions extends CaptureOptions { outputDeviceId?: string }
 
-export function useDuplexSession(onTranscript: (text: string) => void = () => {}, onAudioLevel: (rms: number) => void = () => {}, onTurn: (transcript: string, answer: string) => void = () => {}, onLatency: (event: DuplexLatencyEvent) => void = () => {}) {
+export function useDuplexSession(onTranscript: (text: string) => void = () => {}, onAudioLevel: (rms: number, mouthShape?: PlaybackMouthShape) => void = () => {}, onTurn: (transcript: string, answer: string) => void = () => {}, onLatency: (event: DuplexLatencyEvent) => void = () => {}) {
   const state = ref<DuplexState>('idle')
   const active = ref(false)
   const error = ref('')

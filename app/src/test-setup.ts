@@ -1,5 +1,8 @@
 import { createPinia, setActivePinia } from 'pinia'
+import { config } from '@vue/test-utils'
 import { beforeEach, vi } from 'vitest'
+
+config.global.stubs.slider = true
 
 // 每个测试前重置 Pinia 实例，避免状态在测试间泄漏
 beforeEach(() => {

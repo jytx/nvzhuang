@@ -10,6 +10,8 @@ export default uniHelper({
     // 忽略原生插件目录
     '**/nativeplugins/',
     'dist',
+    'playwright-report',
+    'test-results',
     // unplugin-auto-import 生成的类型文件，每次提交都改变，所以加入这里吧，与 .gitignore 配合使用
     'auto-import.d.ts',
     // vite-plugin-uni-pages 生成的类型文件，每次切换分支都一堆不同的，所以直接 .gitignore
@@ -20,6 +22,8 @@ export default uniHelper({
     // 忽略自动生成文件
     'src/service/**',
     'src/static/data/**',
+    // 第三方人脸模型与 WASM 运行时按上游哈希原样打包，不参与源码 lint/format
+    'src/static/models/**',
     '.agents/skills',
   ],
   // https://eslint-config.antfu.me/rules

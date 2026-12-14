@@ -11,6 +11,7 @@ import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.webkit.WebView;
 
 import androidx.webkit.JavaScriptReplyProxy;
@@ -37,6 +38,8 @@ final class NativeDuplexAudioBridge {
     private static final int FRAME_SAMPLES = 320;
     private static final int FRAME_BYTES = FRAME_SAMPLES * 2;
     private static final int PLAYBACK_QUEUE_CHUNKS = 32;
+    private static final long PLAYBACK_LEVEL_INTERVAL_MS = 40;
+    private static final long PLAYBACK_LEVEL_POLL_MS = 20;
 
     private final MainActivity activity;
     private final WebView webView;
@@ -284,6 +287,7 @@ final class NativeDuplexAudioBridge {
             PlaybackRun run = new PlaybackRun(playbackId, track);
             playbackRun = run;
             track.play();
+            run.levelThread.start();
             run.thread.start();
         } catch (RuntimeException failure) {
             emit("playback.error", "", playbackId, null, 0, 0, "duplex_not_supported");
@@ -293,7 +297,7 @@ final class NativeDuplexAudioBridge {
     private void pushPlayback(String playbackId, String encoded) {
         PlaybackRun run = playbackRun;
         if (run == null || !run.playbackId.equals(playbackId) || run.ending || run.cancelled.get()) return;
-        if (!NativeAudioProtocol.isValidEncodedPcmLength(encoded)) {
+        if (!NativeAudioProtocol.isValidEncodedPcm(encoded)) {
             run.fail("invalid_audio_frame");
             return;
         }
@@ -328,14 +332,21 @@ final class NativeDuplexAudioBridge {
         final AudioTrack track;
         final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(PLAYBACK_QUEUE_CHUNKS);
         final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicBoolean monitoringLevels = new AtomicBoolean(true);
+        final PlaybackLevelTracker levelTracker = new PlaybackLevelTracker();
+        final PlaybackHeadTracker playbackHeadTracker = new PlaybackHeadTracker();
         final Thread thread;
+        final Thread levelThread;
+        final Object levelEmissionLock = new Object();
         volatile boolean ending;
-        long framesWritten;
+        volatile long framesWritten;
+        boolean terminalZeroEmitted;
 
         PlaybackRun(String playbackId, AudioTrack track) {
             this.playbackId = playbackId;
             this.track = track;
             this.thread = new Thread(this, "companion-audio-playback");
+            this.levelThread = new Thread(this::reportPlaybackLevels, "companion-audio-level");
         }
 
         @Override
@@ -347,6 +358,7 @@ final class NativeDuplexAudioBridge {
                         if (!ending) continue;
                         break;
                     }
+                    levelTracker.enqueue(pcm);
                     int offset = 0;
                     while (offset < pcm.length && !cancelled.get()) {
                         int written = track.write(pcm, offset, pcm.length - offset, AudioTrack.WRITE_BLOCKING);
@@ -356,28 +368,88 @@ final class NativeDuplexAudioBridge {
                     }
                 }
                 while (ending && !cancelled.get()
-                        && Integer.toUnsignedLong(track.getPlaybackHeadPosition()) < framesWritten) {
+                        && playbackFramePosition() < framesWritten) {
                     Thread.sleep(10);
                 }
                 if (!cancelled.get() && playbackRun == this) {
                     playbackRun = null;
+                    finishLevelReporting();
                     emit("playback.complete", "", playbackId, null, 0, 0, "");
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (RuntimeException failure) {
-                if (!cancelled.get()) emit("playback.error", "", playbackId, null, 0, 0, "seeduplex_unavailable");
+                if (!cancelled.get()) {
+                    finishLevelReporting();
+                    emit("playback.error", "", playbackId, null, 0, 0, "seeduplex_unavailable");
+                }
             } finally {
                 cancelled.set(true);
+                finishLevelReporting();
                 try { track.stop(); } catch (IllegalStateException ignored) { }
                 track.flush();
                 track.release();
             }
         }
 
+        void reportPlaybackLevels() {
+            long lastEmission = 0;
+            boolean reportedActiveLevel = false;
+            PlaybackLevelTracker.LevelAccumulator accumulator = new PlaybackLevelTracker.LevelAccumulator();
+            try {
+                while (monitoringLevels.get() && !cancelled.get()) {
+                    long framePosition = playbackFramePosition();
+                    PlaybackLevelTracker.Level level = levelTracker.levelAt(framePosition, framesWritten);
+                    accumulator.add(level);
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastEmission >= PLAYBACK_LEVEL_INTERVAL_MS) {
+                        PlaybackLevelTracker.Level emission = accumulator.drain();
+                        if (emission.active || reportedActiveLevel) {
+                            emitLevel(emission.rms, emission.peak, emission.mouthShape, framePosition);
+                        }
+                        reportedActiveLevel = emission.active;
+                        lastEmission = now;
+                    }
+                    Thread.sleep(PLAYBACK_LEVEL_POLL_MS);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        synchronized long playbackFramePosition() {
+            return playbackHeadTracker.update(track.getPlaybackHeadPosition());
+        }
+
+        void emitLevel(double rms, double peak, String mouthShape, long framePosition) {
+            synchronized (levelEmissionLock) {
+                if (!terminalZeroEmitted) {
+                    emitPlaybackLevel(playbackId, rms, peak, mouthShape, framePosition);
+                }
+            }
+        }
+
+        void finishLevelReporting() {
+            monitoringLevels.set(false);
+            levelThread.interrupt();
+            levelTracker.clear();
+            synchronized (levelEmissionLock) {
+                if (terminalZeroEmitted) return;
+                terminalZeroEmitted = true;
+                long framePosition;
+                try {
+                    framePosition = playbackFramePosition();
+                } catch (RuntimeException unavailable) {
+                    framePosition = framesWritten;
+                }
+                emitPlaybackLevel(playbackId, 0, 0, "closed", framePosition);
+            }
+        }
+
         void fail(String code) {
             if (!cancelled.getAndSet(true)) {
                 queue.clear();
+                finishLevelReporting();
                 try { track.pause(); track.flush(); } catch (IllegalStateException ignored) { }
                 emit("playback.error", "", playbackId, null, 0, 0, code);
             }
@@ -386,6 +458,7 @@ final class NativeDuplexAudioBridge {
         void stop() {
             if (cancelled.getAndSet(true)) return;
             queue.clear();
+            finishLevelReporting();
             try { track.pause(); track.flush(); } catch (IllegalStateException ignored) { }
             thread.interrupt();
         }
@@ -401,6 +474,19 @@ final class NativeDuplexAudioBridge {
         resetForNavigation();
     }
 
+    private void emitPlaybackLevel(String playbackId, double rms, double peak, String mouthShape, long framePosition) {
+        JSONObject event = new JSONObject();
+        try {
+            event.put("type", "playback.level");
+            event.put("playbackId", playbackId);
+            event.put("rms", rms);
+            event.put("peak", peak);
+            event.put("mouthShape", mouthShape);
+            event.put("framePosition", framePosition);
+        } catch (JSONException impossible) { return; }
+        postEvent(event.toString());
+    }
+
     private void emit(String type, String sessionId, String playbackId, String pcm, double rms, double peak, String code) {
         JSONObject event = new JSONObject();
         try {
@@ -412,11 +498,19 @@ final class NativeDuplexAudioBridge {
             if (peak != 0 || type.equals("capture.frame")) event.put("peak", peak);
             if (code != null && !code.isEmpty()) event.put("code", code);
         } catch (JSONException impossible) { return; }
-        String payload = event.toString();
+        postEvent(event.toString());
+    }
+
+    private void postEvent(String payload) {
         activity.runOnUiThread(() -> {
-            JavaScriptReplyProxy proxy = replyProxy;
-            if (proxy == null || !isTrustedPage()) return;
-            try { proxy.postMessage(payload); } catch (RuntimeException ignored) { }
+            if (!isTrustedPage()) return;
+            try {
+                String script = "window.__companionAudioDispatch&&window.__companionAudioDispatch("
+                        + JSONObject.quote(payload) + ");";
+                webView.evaluateJavascript(script, null);
+            } catch (RuntimeException failure) {
+                android.util.Log.e("CompanionAudio", "Failed to dispatch native audio event", failure);
+            }
         });
     }
 }

@@ -34,6 +34,7 @@ export interface TryonJob {
   result_b64?: string
   mime?: string
   model: string
+  model_key?: string
   error_code?: string
   error_message?: string
   created_at: string

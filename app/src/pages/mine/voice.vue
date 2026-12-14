@@ -1,9 +1,10 @@
 <script lang="ts" setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { onHide, onLoad } from '@dcloudio/uni-app'
+import { onHide, onLoad, onShow } from '@dcloudio/uni-app'
 import { getVoiceStatus, getVoiceTasks, getVoiceTodos, setVoiceTodo, startVoiceTask } from '@/api/voice'
 import type { TodoSummary, VoiceStatus, VoiceTaskStatus } from '@/api/voice'
 import { useSettingsStore } from '@/store/settings'
+import { useTryonStore } from '@/store/tryon'
 import { validateVoiceEndpoint } from '@/composables/voice/voiceProtocol'
 import { supportsDuplexCapture } from '@/composables/voice/usePcmCapture'
 import { useDuplexSession } from '@/composables/voice/useDuplexSession'
@@ -35,8 +36,11 @@ import { executeCompanionRestoreTransaction } from '@/composables/companion/comp
 import { createDiagnosticReport } from '@/composables/companion/diagnosticReport'
 import { useDiagnosticTimeline } from '@/composables/companion/useDiagnosticTimeline'
 import { confirmCloudCost } from '@/composables/companion/cloudCostGuard'
+import { isSafeTryonJobId, tryonJobToCompanionPortrait } from '@/composables/companion/tryonCompanionAvatar'
+import { resolveCompanionMotionState } from '@/composables/companion/avatarMotionState'
 import { CHARACTERS, FACES, OUTFITS, POSES } from '@/composables/character/catalog'
 import AvatarRenderer from '@/components/companion/AvatarRenderer.vue'
+import type { PlaybackMouthShape } from '@/composables/voice/nativeAudio'
 
 definePage({
   style: {
@@ -53,15 +57,12 @@ const error = ref('')
 const updating = ref<number | null>(null)
 const voiceProviderPreference = useVoiceProviderPreference()
 const voiceProvider = voiceProviderPreference.provider
-onLoad((options) => {
-  if (options?.provider === 'seeduplex')
-    voiceProviderPreference.select('seeduplex')
-})
 const voiceState = ref<'idle' | 'connecting' | 'recording' | 'processing' | 'playing'>('idle')
 const transcript = ref('')
 const answer = ref('')
 const voiceError = ref('')
 const settingsStore = useSettingsStore()
+const tryonStore = useTryonStore()
 const character = useCharacter()
 const { profile, face, outfit, portrait, assetError, portraitError } = character
 const avatarToolAudit = character.toolAudit
@@ -86,11 +87,41 @@ const microphoneTest = useMicrophoneTest()
 const speakerTest = useSpeakerTest()
 const captureDiagnostics = ref<CaptureDiagnostics>()
 const avatarLevel = ref(0)
+const avatarMouthShape = ref<PlaybackMouthShape>()
+const avatarVisible = ref(true)
+const importedTryonNotice = ref('')
+const autoStartCallRequested = ref(false)
+const customerCallStarting = ref(false)
+const callCapabilityChecked = ref(false)
+const advancedUiEnabled = false
+onLoad((options) => {
+  // 普通客户始终进入默认的豆包 SeedDuplex 通话，不暴露供应商选择。
+  voiceProviderPreference.select('seeduplex')
+  const jobId = options?.tryonJobId
+  if (!jobId)
+    return
+  if (!isSafeTryonJobId(jobId)) {
+    importedTryonNotice.value = '换装结果标识无效，请从换装结果页重新进入。'
+    return
+  }
+  const job = tryonStore.getStagedCompanionAvatar(jobId)
+  const importedPortrait = tryonJobToCompanionPortrait(job)
+  if (!importedPortrait || !character.usePortraitResult(profile.value, importedPortrait)) {
+    importedTryonNotice.value = '未找到可用的换装结果，请从换装结果页重新进入。'
+    return
+  }
+  importedTryonNotice.value = '已使用本次换装结果作为伴侣形象，可以直接开始通话。'
+  autoStartCallRequested.value = true
+  maybeAutoStartCustomerCall()
+})
 const duplex = useDuplexSession((text) => {
   const intent = character.applyIntent(text)
   if (intent?.ok && intent.kind === 'character')
     duplex.stop()
-}, (level) => { avatarLevel.value = level }, (userText, assistantText) => {
+}, (level, mouthShape) => {
+  avatarLevel.value = level
+  avatarMouthShape.value = mouthShape
+}, (userText, assistantText) => {
   archive.append(profile.value.characterId, userText, assistantText)
 }, (event) => {
   latency.note(event)
@@ -102,6 +133,47 @@ const { active: duplexActive, state: duplexState, error: duplexError, errorCode:
 const duplexSupported = ref(false)
 const displayedTranscript = computed(() => duplexActive.value ? duplexTranscript.value : transcript.value)
 const displayedAnswer = computed(() => duplexActive.value ? duplexAnswer.value : answer.value)
+const customerCallStatus = computed(() => {
+  if (duplexError.value || voiceError.value)
+    return '连接遇到问题'
+  if (!callCapabilityChecked.value)
+    return '正在检查通话能力'
+  if (!duplexSupported.value)
+    return '当前设备暂不支持实时通话'
+  if (customerCallStarting.value || duplexState.value === 'connecting')
+    return '正在连接'
+  if (duplexMuted.value)
+    return '通话中 · 麦克风已静音'
+  if (duplexState.value === 'playing')
+    return `${profile.value.displayName} 正在回应`
+  if (duplexState.value === 'speaking')
+    return '正在聆听你说话'
+  if (duplexState.value === 'thinking')
+    return '正在思考'
+  if (duplexActive.value)
+    return '通话中'
+  return '准备就绪'
+})
+const customerCallHint = computed(() => {
+  if (duplexError.value || voiceError.value)
+    return duplexError.value || voiceError.value
+  if (!callCapabilityChecked.value)
+    return '正在准备麦克风和实时语音能力。'
+  if (!duplexSupported.value)
+    return '当前环境尚未启用实时语音，请更新 App 或检查麦克风权限。'
+  if (duplexActive.value)
+    return duplexMuted.value ? '点击恢复麦克风后即可继续说话。' : '像普通电话一样直接说话，也可以随时插话。'
+  return importedTryonNotice.value || '点击开始通话，首次使用时请允许麦克风权限。'
+})
+const customerCallButtonText = computed(() => {
+  if (duplexActive.value)
+    return duplexState.value === 'connecting' ? '取消连接' : '结束通话'
+  if (customerCallStarting.value)
+    return '正在连接…'
+  if (duplexError.value || voiceError.value)
+    return '重新连接'
+  return '开始通话'
+})
 const characterArchive = computed(() => archive.entries.value.filter(item => item.characterId === profile.value.characterId))
 const archiveQuery = ref('')
 const archiveFavoritesOnly = ref(false)
@@ -207,6 +279,12 @@ const sessionNotice = ref('')
 let resetTimer: ReturnType<typeof setTimeout> | undefined
 const discardCurrentInput = ref(false)
 const recordingActive = ref(false)
+const avatarMotionState = computed(() => resolveCompanionMotionState({
+  duplexActive: duplexActive.value,
+  duplexState: duplexState.value,
+  voiceState: voiceState.value,
+  recordingActive: recordingActive.value,
+}))
 const inputRms = ref(0)
 const inputPeak = ref(0)
 const inputSignalDetected = ref(false)
@@ -295,6 +373,32 @@ async function startDuplex() {
   sessionStats.reset()
   duplexRequested = true
   await connectDuplex()
+}
+async function handleCustomerCall() {
+  if (duplexActive.value) {
+    stopDuplex()
+    return
+  }
+  if (customerCallStarting.value)
+    return
+  customerCallStarting.value = true
+  try {
+    await startDuplex()
+  }
+  finally {
+    customerCallStarting.value = false
+  }
+}
+function maybeAutoStartCustomerCall() {
+  if (!autoStartCallRequested.value || !pageActive || !duplexSupported.value)
+    return
+  autoStartCallRequested.value = false
+  void handleCustomerCall()
+}
+function goBack() {
+  uni.navigateBack({
+    fail: () => uni.switchTab({ url: '/pages/tryon/index' }),
+  })
 }
 function retryDuplexNow() {
   if (!reconnect.retryNow())
@@ -1821,6 +1925,8 @@ watch(reconnect.online, (online) => {
 
 // #ifdef H5
 function handleVisibilityChange() {
+  avatarVisible.value = !document.hidden
+  pageActive = !document.hidden
   if (document.hidden) {
     duplexRequested = false
     reconnect.cancel()
@@ -1833,6 +1939,8 @@ function handleVisibilityChange() {
 // #endif
 
 onHide(() => {
+  avatarVisible.value = false
+  pageActive = false
   duplexRequested = false
   reconnect.cancel()
   quality.stop()
@@ -1840,6 +1948,10 @@ onHide(() => {
   interruptVoice()
   portraitQueue.cancelAll()
   speakerTest.cancel()
+})
+onShow(() => {
+  avatarVisible.value = true
+  pageActive = true
 })
 onMounted(() => {
   pageActive = true
@@ -1850,7 +1962,9 @@ onMounted(() => {
   // #ifdef H5
   duplexSupported.value = supportsDuplexCapture()
   // #endif
+  callCapabilityChecked.value = true
   setupRecorder()
+  maybeAutoStartCustomerCall()
   // #ifdef H5
   document.addEventListener('visibilitychange', handleVisibilityChange)
   // #endif
@@ -1896,7 +2010,92 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <view data-testid="companion-page" class="voice-page">
+  <view data-testid="companion-page" class="customer-call-page">
+    <view class="customer-call-topbar">
+      <button class="customer-icon-button" aria-label="返回上一页" @tap="goBack">
+        <view class="i-carbon-chevron-left customer-icon" aria-hidden="true" />
+      </button>
+      <view class="customer-title-block">
+        <text class="customer-title">与 {{ profile.displayName }} 通话</text>
+        <text class="customer-subtitle">豆包实时语音</text>
+      </view>
+      <view class="customer-topbar-spacer" />
+    </view>
+
+    <view class="customer-avatar-card">
+      <AvatarRenderer
+        :model-id="profile.avatarModelId"
+        :face-src="face?.src"
+        :portrait-src="portrait?.imageUrl"
+        :pose-id="profile.poseId"
+        :outfit-id="profile.outfitId"
+        :outfit-library="profile.outfitLibrary"
+        :speaking="duplexState === 'playing' || voiceState === 'playing'"
+        :audio-level="avatarLevel"
+        :audio-mouth-shape="avatarMouthShape"
+        :motion-state="avatarMotionState"
+        :visible="avatarVisible"
+      />
+      <view class="customer-status" role="status" aria-live="polite">
+        <view class="customer-status-dot" :class="{ active: duplexActive, error: duplexError || voiceError }" aria-hidden="true" />
+        <text class="customer-status-text">{{ customerCallStatus }}</text>
+      </view>
+      <text class="customer-call-hint">{{ customerCallHint }}</text>
+    </view>
+
+    <text v-if="importedTryonNotice" data-testid="imported-tryon-notice" class="customer-image-notice">
+      已使用本次换装结果作为当前通话形象
+    </text>
+
+    <view v-if="displayedTranscript || displayedAnswer" class="customer-conversation" aria-live="polite">
+      <view v-if="displayedTranscript" class="customer-message customer-message-user">
+        <text class="customer-message-label">你</text>
+        <text class="customer-message-text">{{ displayedTranscript }}</text>
+      </view>
+      <view v-if="displayedAnswer" class="customer-message customer-message-companion">
+        <text class="customer-message-label">{{ profile.displayName }}</text>
+        <text class="customer-message-text">{{ displayedAnswer }}</text>
+      </view>
+    </view>
+
+    <view v-if="duplexError || voiceError" class="customer-error" role="alert">
+      <text>{{ duplexError || voiceError }}</text>
+      <button class="customer-text-button" @tap="openSettings">
+        检查通话设置
+      </button>
+    </view>
+
+    <view class="customer-call-actions">
+      <button
+        v-if="duplexActive && duplexState !== 'connecting'"
+        class="customer-secondary-button"
+        :aria-pressed="duplexMuted"
+        @tap="toggleDuplexMute"
+      >
+        <view :class="duplexMuted ? 'i-carbon-microphone-off' : 'i-carbon-microphone'" class="customer-action-icon" aria-hidden="true" />
+        {{ duplexMuted ? '恢复麦克风' : '静音' }}
+      </button>
+      <button
+        class="customer-primary-button"
+        :class="{ danger: duplexActive }"
+        :disabled="customerCallStarting || (callCapabilityChecked && !duplexSupported && !duplexActive)"
+        @tap="handleCustomerCall"
+      >
+        {{ customerCallButtonText }}
+      </button>
+      <button
+        v-if="callCapabilityChecked && !duplexSupported && !duplexActive"
+        class="customer-text-button customer-settings-link"
+        @tap="openSettings"
+      >
+        检查通话设置
+      </button>
+    </view>
+  </view>
+
+  <!-- eslint-disable vue/html-indent -->
+  <view v-show="advancedUiEnabled" aria-hidden="true">
+  <view class="voice-page">
     <view class="page-head">
       <view>
         <text class="eyebrow">AI COMPANION CALL</text>
@@ -1918,7 +2117,7 @@ onUnmounted(() => {
 
     <view class="mb-24rpx rounded-12rpx bg-white p-24rpx">
       <text class="section-title">陪伴角色 · {{ profile.displayName }}</text>
-      <AvatarRenderer :model-id="profile.avatarModelId" :face-src="face?.src" :portrait-src="portrait?.imageUrl" :pose-id="profile.poseId" :outfit-id="profile.outfitId" :outfit-library="profile.outfitLibrary" :speaking="duplexState === 'playing' || voiceState === 'playing'" :audio-level="avatarLevel" />
+      <text v-if="importedTryonNotice" data-testid="imported-tryon-notice" class="live-hint mb-12rpx block">{{ importedTryonNotice }}</text>
       <view class="flex flex-wrap gap-16rpx">
         <picker :range="CHARACTERS" range-key="label" @change="chooseCharacter(Number($event.detail.value))">
           <button class="provider-option">
@@ -2362,9 +2561,316 @@ onUnmounted(() => {
   </view>
 
   <text class="privacy-note">仅检查配置指定的模型路径及本机服务端口。不会扫描其它本机文件、数据库内容或用户资料。</text>
+  </view>
+  <!-- eslint-enable vue/html-indent -->
 </template>
 
 <style scoped>
+.customer-call-page {
+  --call-primary: #116b5f;
+  --call-primary-pressed: #0b5148;
+  --call-danger: #ba3a3a;
+  --call-danger-pressed: #922d2d;
+  --call-surface: #fff;
+  --call-surface-soft: #f0f7f5;
+  --call-text: #182321;
+  --call-text-muted: #52625f;
+  --call-border: #d6e3df;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  padding: calc(16rpx + env(safe-area-inset-top)) 32rpx calc(32rpx + env(safe-area-inset-bottom));
+  overflow: hidden;
+  background: linear-gradient(180deg, #edf7f4 0%, #f7faf9 48%, #fff 100%);
+  color: var(--call-text);
+}
+
+.customer-call-topbar {
+  display: flex;
+  align-items: center;
+  min-height: 96rpx;
+  margin-bottom: 24rpx;
+}
+
+.customer-icon-button,
+.customer-topbar-spacer {
+  width: 96rpx;
+  min-width: 96rpx;
+  height: 96rpx;
+}
+
+.customer-icon-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 48rpx;
+  background: rgb(255 255 255 / 88%);
+  color: var(--call-text);
+  line-height: 1;
+}
+
+.customer-icon-button::after,
+.customer-primary-button::after,
+.customer-secondary-button::after,
+.customer-text-button::after {
+  border: 0;
+}
+
+.customer-icon-button:active,
+.customer-secondary-button:active {
+  background: #e2eeeb;
+}
+
+.customer-icon {
+  width: 40rpx;
+  height: 40rpx;
+  font-size: 40rpx;
+}
+
+.customer-title-block {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  padding: 0 16rpx;
+}
+
+.customer-title,
+.customer-subtitle,
+.customer-status-text,
+.customer-call-hint,
+.customer-image-notice,
+.customer-message-label,
+.customer-message-text {
+  display: block;
+}
+
+.customer-title {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 34rpx;
+  font-weight: 700;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.customer-subtitle {
+  margin-top: 4rpx;
+  color: var(--call-text-muted);
+  font-size: 24rpx;
+  line-height: 1.4;
+}
+
+.customer-avatar-card {
+  padding: 20rpx;
+  overflow: hidden;
+  border: 2rpx solid rgb(214 227 223 / 80%);
+  border-radius: 32rpx;
+  background: var(--call-surface);
+  box-shadow: 0 18rpx 48rpx rgb(38 74 68 / 10%);
+}
+
+.customer-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12rpx;
+  margin-top: 20rpx;
+}
+
+.customer-status-dot {
+  width: 16rpx;
+  height: 16rpx;
+  border-radius: 50%;
+  background: #82908d;
+}
+
+.customer-status-dot.active {
+  background: #15966e;
+  box-shadow: 0 0 0 8rpx rgb(21 150 110 / 12%);
+}
+
+.customer-status-dot.error {
+  background: var(--call-danger);
+  box-shadow: none;
+}
+
+.customer-status-text {
+  font-size: 30rpx;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.customer-call-hint {
+  margin: 12rpx auto 4rpx;
+  color: var(--call-text-muted);
+  font-size: 26rpx;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.customer-image-notice {
+  margin: 20rpx 8rpx 0;
+  color: var(--call-text-muted);
+  font-size: 24rpx;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.customer-conversation {
+  max-height: 300rpx;
+  margin-top: 24rpx;
+  overflow-y: auto;
+}
+
+.customer-message {
+  margin-bottom: 16rpx;
+  padding: 18rpx 22rpx;
+  border-radius: 20rpx;
+}
+
+.customer-message-user {
+  margin-left: 64rpx;
+  background: #e0f1ec;
+}
+
+.customer-message-companion {
+  margin-right: 64rpx;
+  background: var(--call-surface);
+  box-shadow: 0 8rpx 24rpx rgb(38 74 68 / 8%);
+}
+
+.customer-message-label {
+  margin-bottom: 4rpx;
+  color: var(--call-primary);
+  font-size: 22rpx;
+  font-weight: 700;
+}
+
+.customer-message-text {
+  font-size: 27rpx;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.customer-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8rpx;
+  margin-top: 24rpx;
+  padding: 20rpx 24rpx;
+  border: 2rpx solid #e9bcbc;
+  border-radius: 20rpx;
+  background: #fff4f4;
+  color: #8d2727;
+  font-size: 25rpx;
+  line-height: 1.5;
+}
+
+.customer-call-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 16rpx;
+  margin-top: auto;
+  padding-top: 28rpx;
+}
+
+.customer-primary-button,
+.customer-secondary-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 104rpx;
+  margin: 0;
+  border-radius: 52rpx;
+  font-size: 30rpx;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.customer-primary-button {
+  background: var(--call-primary);
+  color: #fff;
+  box-shadow: 0 14rpx 32rpx rgb(17 107 95 / 22%);
+}
+
+.customer-primary-button:active {
+  background: var(--call-primary-pressed);
+}
+
+.customer-primary-button.danger {
+  background: var(--call-danger);
+  box-shadow: 0 14rpx 32rpx rgb(186 58 58 / 18%);
+}
+
+.customer-primary-button.danger:active {
+  background: var(--call-danger-pressed);
+}
+
+.customer-primary-button[disabled] {
+  background: #9aa5a2;
+  box-shadow: none;
+  color: #fff;
+  opacity: 0.72;
+}
+
+.customer-secondary-button {
+  min-height: 96rpx;
+  border: 2rpx solid var(--call-border);
+  background: var(--call-surface);
+  color: var(--call-text);
+}
+
+.customer-action-icon {
+  width: 36rpx;
+  height: 36rpx;
+  margin-right: 12rpx;
+  font-size: 36rpx;
+}
+
+.customer-text-button {
+  min-height: 72rpx;
+  margin: 0;
+  padding: 8rpx 16rpx;
+  background: transparent;
+  color: var(--call-primary);
+  font-size: 25rpx;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.customer-settings-link {
+  align-self: center;
+  min-height: 88rpx;
+}
+
+@media (orientation: landscape) {
+  .customer-call-page {
+    padding-right: max(48rpx, env(safe-area-inset-right));
+    padding-left: max(48rpx, env(safe-area-inset-left));
+    overflow-y: auto;
+  }
+
+  .customer-avatar-card {
+    max-width: 760rpx;
+    margin: 0 auto;
+  }
+
+  .customer-call-actions,
+  .customer-conversation,
+  .customer-error {
+    width: 100%;
+    max-width: 760rpx;
+    margin-right: auto;
+    margin-left: auto;
+  }
+}
+
 .reconnect-panel,
 .runtime-panel {
   margin-top: 20rpx;

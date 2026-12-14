@@ -1,8 +1,9 @@
 import { MAX_PLAYER_SECONDS, OUTPUT_RATE } from './voiceProtocol'
 import { audioGeneration, getNativeAudioBridge, listenNativeAudio, pcmToBase64 } from './nativeAudio'
-import type { NativeAudioBridge } from './nativeAudio'
+import type { NativeAudioBridge, PlaybackMouthShape } from './nativeAudio'
+import { classifyPlaybackMouthShape } from './playbackMouthShape'
 
-export function useStreamingPlayer(onComplete: (turn: string) => void, onLevel: (rms: number) => void = () => {}, onError: (code: string) => void = () => {}) {
+export function useStreamingPlayer(onComplete: (turn: string) => void, onLevel: (rms: number, mouthShape?: PlaybackMouthShape) => void = () => {}, onError: (code: string) => void = () => {}) {
   let context: AudioContext | undefined
   let nativeBridge: NativeAudioBridge | undefined
   let releaseNative: (() => void) | undefined
@@ -13,35 +14,106 @@ export function useStreamingPlayer(onComplete: (turn: string) => void, onLevel: 
   let ended = false
   let bytes = 0
   let outputDeviceId = ''
+  let nativeLevel = 0
+  let nativeMouthShape: PlaybackMouthShape | undefined
+  let lastNativeFramePosition = -1
+  let nativeLevelTimer: ReturnType<typeof setTimeout> | undefined
   const sources = new Set<AudioBufferSourceNode>()
+  function stopNativeLevelTimer() {
+    if (nativeLevelTimer !== undefined) {
+      clearTimeout(nativeLevelTimer)
+      nativeLevelTimer = undefined
+    }
+  }
+  function closeNativeLevel() {
+    stopNativeLevelTimer()
+    nativeLevel = 0
+    nativeMouthShape = undefined
+    onLevel(0)
+  }
+  function fadeNativeLevel(levelEpoch: number, levelPlaybackId: string) {
+    if (levelEpoch !== epoch || levelPlaybackId !== playbackId)
+      return
+    nativeLevel *= 0.55
+    if (nativeLevel < 0.01) {
+      closeNativeLevel()
+      return
+    }
+    if (nativeMouthShape)
+      onLevel(nativeLevel, nativeMouthShape)
+    else
+      onLevel(nativeLevel)
+    nativeLevelTimer = setTimeout(() => fadeNativeLevel(levelEpoch, levelPlaybackId), 40)
+  }
+  function updateNativeLevel(rms: number, mouthShape?: PlaybackMouthShape) {
+    stopNativeLevelTimer()
+    const coefficient = rms >= nativeLevel ? 0.7 : 0.3
+    nativeLevel += (rms - nativeLevel) * coefficient
+    nativeMouthShape = mouthShape
+    if (mouthShape)
+      onLevel(nativeLevel, mouthShape)
+    else
+      onLevel(nativeLevel)
+    const levelEpoch = epoch
+    const levelPlaybackId = playbackId
+    nativeLevelTimer = setTimeout(() => fadeNativeLevel(levelEpoch, levelPlaybackId), 120)
+  }
   function clear() {
     epoch++
-    nativeBridge?.clearPlayback()
+    try {
+      nativeBridge?.clearPlayback()
+    }
+    catch { /* Local cleanup must survive a detached native bridge. */ }
     playbackId = ''
+    lastNativeFramePosition = -1
     for (const source of sources) {
       source.onended = null
-      source.stop()
-      source.disconnect()
+      try {
+        source.stop()
+      }
+      catch { /* Continue releasing the remaining sources. */ }
+      try {
+        source.disconnect()
+      }
+      catch { /* Continue releasing the remaining sources. */ }
     }
     sources.clear()
     nextTime = 0
     ended = false
     bytes = 0
     turn = ''
-    onLevel(0)
+    closeNativeLevel()
   }
   async function prepare() {
-    nativeBridge = getNativeAudioBridge()
+    releaseNative?.()
+    releaseNative = undefined
+    const nextNativeBridge = getNativeAudioBridge()
+    const outputModeChanged = nativeBridge !== nextNativeBridge
+    if (outputModeChanged && (nativeBridge || turn || playbackId || sources.size))
+      clear()
+    nativeBridge = nextNativeBridge
     if (nativeBridge) {
-      releaseNative?.()
       releaseNative = listenNativeAudio((event) => {
         if (!playbackId || event.playbackId !== playbackId)
           return
         if (event.type === 'playback.complete' && ended && turn) {
           const completed = turn
           playbackId = turn = ''
-          onLevel(0)
+          closeNativeLevel()
           onComplete(completed)
+        }
+        else if (event.type === 'playback.level' && typeof event.rms === 'number' && typeof event.peak === 'number' && typeof event.framePosition === 'number') {
+          const terminalZero = event.rms === 0 && event.peak === 0
+          if (terminalZero) {
+            lastNativeFramePosition = Math.max(lastNativeFramePosition, event.framePosition)
+            closeNativeLevel()
+            return
+          }
+          if (event.framePosition <= lastNativeFramePosition) {
+            return
+          }
+          lastNativeFramePosition = event.framePosition
+          updateNativeLevel(Math.max(event.rms, event.peak * 0.25), event.mouthShape)
         }
         else if (event.type === 'playback.error') {
           clear()
@@ -74,7 +146,13 @@ export function useStreamingPlayer(onComplete: (turn: string) => void, onLevel: 
     turn = id
     if (nativeBridge) {
       playbackId = audioGeneration('playback')
-      nativeBridge.beginPlayback(playbackId)
+      try {
+        nativeBridge.beginPlayback(playbackId)
+      }
+      catch (error) {
+        clear()
+        throw error
+      }
     }
   }
   function completeIfDrained() {
@@ -93,13 +171,14 @@ export function useStreamingPlayer(onComplete: (turn: string) => void, onLevel: 
     if (nativeBridge) {
       if (pcm.byteLength > 64 * 1024 || bytes + pcm.byteLength > 32 * 1024 * 1024)
         throw new Error('audio_backpressure')
+      try {
+        nativeBridge.pushPlayback(playbackId, pcmToBase64(pcm))
+      }
+      catch (error) {
+        clear()
+        throw error
+      }
       bytes += pcm.byteLength
-      nativeBridge.pushPlayback(playbackId, pcmToBase64(pcm))
-      const view = new DataView(pcm)
-      let squared = 0
-      for (let index = 0; index < pcm.byteLength; index += 2)
-        squared += (view.getInt16(index, true) / 32768) ** 2
-      onLevel(Math.sqrt(squared / (pcm.byteLength / 2)))
       return true
     }
     if (!context)
@@ -107,7 +186,6 @@ export function useStreamingPlayer(onComplete: (turn: string) => void, onLevel: 
     const duration = pcm.byteLength / 2 / OUTPUT_RATE
     if (Math.max(0, nextTime - context.currentTime) + duration > MAX_PLAYER_SECONDS || bytes + pcm.byteLength > 32 * 1024 * 1024)
       throw new Error('audio_backpressure')
-    bytes += pcm.byteLength
     const buffer = context.createBuffer(1, pcm.byteLength / 2, OUTPUT_RATE)
     const output = buffer.getChannelData(0)
     const view = new DataView(pcm)
@@ -118,34 +196,67 @@ export function useStreamingPlayer(onComplete: (turn: string) => void, onLevel: 
     }
     const source = context.createBufferSource()
     source.buffer = buffer
-    source.connect(context.destination)
     const generation = epoch
     source.onended = () => {
-      source.disconnect()
+      source.onended = null
+      try {
+        source.disconnect()
+      }
+      catch { /* Completion must survive a detached output node. */ }
       sources.delete(source)
       if (generation === epoch)
         completeIfDrained()
     }
-    sources.add(source)
-    nextTime = Math.max(nextTime, context.currentTime + (sources.size === 1 ? 0.08 : 0))
-    source.start(nextTime)
-    nextTime += duration
-    onLevel(Math.sqrt(squared / output.length))
+    const startAt = Math.max(nextTime, context.currentTime + (sources.size ? 0 : 0.08))
+    try {
+      source.connect(context.destination)
+      sources.add(source)
+      source.start(startAt)
+    }
+    catch (error) {
+      source.onended = null
+      sources.delete(source)
+      try {
+        source.disconnect()
+      }
+      catch { /* Preserve the original scheduling failure. */ }
+      throw error
+    }
+    bytes += pcm.byteLength
+    nextTime = startAt + duration
+    const level = Math.sqrt(squared / output.length)
+    const mouthShape = classifyPlaybackMouthShape(output, OUTPUT_RATE)
+    if (mouthShape === 'closed' && level > 0)
+      onLevel(level)
+    else
+      onLevel(level, mouthShape)
     return true
   }
   function end(id: string) {
     if (turn === id) {
       ended = true
-      if (nativeBridge)
-        nativeBridge.endPlayback(playbackId)
-      else
+      if (nativeBridge) {
+        try {
+          nativeBridge.endPlayback(playbackId)
+        }
+        catch (error) {
+          clear()
+          throw error
+        }
+      }
+      else {
         completeIfDrained()
+      }
     }
   }
   function dispose() {
     clear()
-    if (context && context.state !== 'closed')
-      void context.close()
+    if (context && context.state !== 'closed') {
+      try {
+        void context.close().catch(() => {})
+      }
+      catch { /* The rest of disposal must still complete. */ }
+    }
     context = undefined
     releaseNative?.()
     releaseNative = undefined

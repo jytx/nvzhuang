@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { TryonDraft, TryonJob, TryonSize } from '@/types/tryon'
 import type { Garment, ModelPortrait } from '@/types/garment'
+import { isSafeTryonJobId, tryonJobToCompanionPortrait } from '@/composables/companion/tryonCompanionAvatar'
 
 const HISTORY_KEY = 'nvzhuang:history:v1'
 
@@ -21,6 +22,7 @@ export const useTryonStore = defineStore('tryon', () => {
 
   const history = ref<TryonJob[]>([])
   const currentJob = ref<TryonJob | null>(null)
+  const companionAvatarJob = ref<TryonJob | null>(null)
 
   const initHistory = () => {
     try {
@@ -99,13 +101,29 @@ export const useTryonStore = defineStore('tryon', () => {
     const idx = history.value.findIndex(item => item.id === id)
     if (idx > -1) {
       history.value.splice(idx, 1)
+      if (companionAvatarJob.value?.id === id)
+        companionAvatarJob.value = null
       persistHistory()
     }
   }
 
   const clearHistory = () => {
     history.value = []
+    companionAvatarJob.value = null
     persistHistory()
+  }
+
+  const stageCompanionAvatar = (job: TryonJob) => {
+    if (!tryonJobToCompanionPortrait(job))
+      return false
+    companionAvatarJob.value = { ...job }
+    return true
+  }
+
+  const getStagedCompanionAvatar = (id: string) => {
+    if (!isSafeTryonJobId(id) || companionAvatarJob.value?.id !== id)
+      return null
+    return { ...companionAvatarJob.value }
   }
 
   initHistory()
@@ -114,6 +132,7 @@ export const useTryonStore = defineStore('tryon', () => {
     draft,
     history,
     currentJob,
+    companionAvatarJob,
     setGarment,
     setPortrait,
     setPersonPhoto,
@@ -124,6 +143,8 @@ export const useTryonStore = defineStore('tryon', () => {
     addHistory,
     deleteHistory,
     clearHistory,
+    stageCompanionAvatar,
+    getStagedCompanionAvatar,
     initHistory,
   }
 })

@@ -138,6 +138,7 @@
     "@dcloudio/uni-mp-weixin": "3.0.0-5020620260917001",
     "@dcloudio/uni-mp-xhs": "3.0.0-5020620260917001",
     "@dcloudio/uni-quickapp-webview": "3.0.0-5020620260917001",
+    "@mediapipe/tasks-vision": "1.2.3",
     "abortcontroller-polyfill": "^1.7.8",
     "alova": "^3.3.3",
     "dayjs": "1.11.10",

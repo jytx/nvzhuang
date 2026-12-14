@@ -30,8 +30,34 @@ final class NativeAudioProtocol {
         return true;
     }
 
-    static boolean isValidEncodedPcmLength(String encoded) {
-        return encoded != null && !encoded.isEmpty() && encoded.length() <= MAX_ENCODED_PCM_CHARS;
+    static boolean isValidEncodedPcm(String encoded) {
+        if (encoded == null || encoded.isEmpty() || encoded.length() > MAX_ENCODED_PCM_CHARS
+                || encoded.length() % 4 != 0) {
+            return false;
+        }
+        int padding = 0;
+        for (int index = 0; index < encoded.length(); index++) {
+            char value = encoded.charAt(index);
+            if (value == '=') {
+                padding++;
+                if (padding > 2 || index < encoded.length() - 2) {
+                    return false;
+                }
+                continue;
+            }
+            if (padding > 0) {
+                return false;
+            }
+            boolean accepted = (value >= 'A' && value <= 'Z')
+                    || (value >= 'a' && value <= 'z')
+                    || (value >= '0' && value <= '9')
+                    || value == '+'
+                    || value == '/';
+            if (!accepted) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static boolean isValidPcm(byte[] pcm) {

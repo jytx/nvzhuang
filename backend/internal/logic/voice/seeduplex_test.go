@@ -291,10 +291,17 @@ func TestSeedDuplexCancelDuringUploadAndReconnect(t *testing.T) {
 }
 
 func TestSeedDuplexEarlyFailuresAndUnsupportedText(t *testing.T) {
+	adapter, err := gcfg.NewAdapterContent(`{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := g.Cfg().GetAdapter()
+	g.Cfg().SetAdapter(adapter)
+	t.Cleanup(func() { g.Cfg().SetAdapter(previous) })
 	t.Setenv("SEEDUPLEX_API_KEY", "")
 	t.Setenv("VOLCENGINE_REALTIME_API_KEY", "")
-	if err := HandleSeedDuplex(context.Background(), nil, nil, nil); err == nil || !strings.Contains(err.Error(), "API Key") {
-		t.Fatalf("missing key diagnostic: %v", err)
+	if startErr := HandleSeedDuplex(context.Background(), nil, nil, nil); startErr == nil || !strings.Contains(startErr.Error(), "API Key") {
+		t.Fatalf("missing key diagnostic: %v", startErr)
 	}
 	if _, err := seedDial(context.Background(), "wss://example.invalid/api/v3/duplex/realtime/dialogue", "fixture-value"); err == nil {
 		t.Fatal("unapproved endpoint accepted")

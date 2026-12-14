@@ -13,7 +13,7 @@ describe('dynamicAvatar', () => {
     expect(normalizeAvatarAudioLevel(2)).toBe(1)
     expect(avatarMouthForLevel(1, false)).toEqual({ openness: 0, shape: 'closed' })
     expect(avatarMouthForLevel(0, true).shape).toBe('small')
-    expect(avatarMouthForLevel(0.1, true).shape).toBe('medium')
+    expect(avatarMouthForLevel(0.1, true).shape).toBe('round')
     expect(avatarMouthForLevel(1, true).shape).toBe('wide')
   })
 
@@ -25,6 +25,7 @@ describe('dynamicAvatar', () => {
     await avatar.renderer.load('linxi-static')
     avatar.renderer.setExpression('speaking')
     avatar.renderer.feedAudioLevel(1)
+    vi.advanceTimersByTime(100)
     expect(avatar.runtimeMode.value).toBe('dynamic2d')
     expect(avatar.mouthShape.value).not.toBe('closed')
     vi.advanceTimersByTime(2500)
@@ -42,6 +43,25 @@ describe('dynamicAvatar', () => {
     expect(avatar.runtimeMode.value).toBe('reduced-motion')
     await expect(avatar.renderer.load('unknown')).rejects.toThrow('avatar_asset_missing')
     expect(avatar.runtimeMode.value).toBe('static-fallback')
+    avatar.renderer.dispose()
+  })
+
+  it('updates the runtime mode when the system motion preference changes', () => {
+    vi.useFakeTimers()
+    let listener: ((event: MediaQueryListEvent) => void) | undefined
+    vi.stubGlobal('window', {
+      matchMedia: () => ({
+        matches: false,
+        addEventListener: (_type: string, callback: (event: MediaQueryListEvent) => void) => {
+          listener = callback
+        },
+        removeEventListener: vi.fn(),
+      }),
+    })
+    const avatar = createDynamicAvatarRenderer()
+    expect(avatar.runtimeMode.value).toBe('dynamic2d')
+    listener?.({ matches: true } as MediaQueryListEvent)
+    expect(avatar.runtimeMode.value).toBe('reduced-motion')
     avatar.renderer.dispose()
   })
 })
